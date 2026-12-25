@@ -1,0 +1,17 @@
+# 运行数据（索引缓存 + 包文件）不进 git
+data/
+
+# 本地测试产物
+*.json
+*.tar.gz
+*.whl
+etag.txt
+
+# 构建产物
+*.exe
+pypigin
+dist/
+
+# 编辑器
+.idea/
+.vscode/

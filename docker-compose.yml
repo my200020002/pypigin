@@ -1,0 +1,32 @@
+services:
+  pypigin:
+    build: .
+    image: pypigin:latest
+    container_name: pypigin
+    restart: unless-stopped
+    ports:
+      - "8180:8180"
+    env_file:
+      - .env
+    environment:
+      # 容器内固定值（覆盖 .env，保证容器场景正确）
+      PYPIGIN_LISTEN_ADDR: 0.0.0.0:8180
+      PYPIGIN_DATA_DIR: /app/data
+      # 容器日志走 docker logs（纯文本），需要彩色时改回 debug
+      PYPIGIN_LOG_LEVEL: info
+    volumes:
+      # 唯一需要持久化的目录：索引缓存 + 包文件
+      # - named volume：权限自动解决（镜像内目录属主为 nonroot，首次挂载时随卷初始化）
+      # - 若改用 bind mount（-v ./data:/app/data），Linux 上需取消下面 user 的注释，
+      #   并把 1000:1000 换成宿主机目录属主的 uid:gid（id -u / id -g 查看），
+      #   否则 nonroot(65532) 写宿主目录会 EPERM
+      - pypigin-data:/app/data
+      # - ./data:/app/data
+    # user: "1000:1000"  # bind mount 时启用
+    healthcheck:
+      # distroless 没有 curl/wget；用二进制自身做一次端口拨测？
+      # 暂不启用，等加 /healthz 探针路由后再开
+      disable: true
+
+volumes:
+  pypigin-data:

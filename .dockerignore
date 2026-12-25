@@ -1,0 +1,17 @@
+# 数据与缓存（容器里挂 named volume，不进镜像）
+data/
+cache/
+packages/
+
+# 之前 curl 的测试产物
+*.json
+*.tar.gz
+*.whl
+etag.txt
+
+# 本地工具与编辑器
+.git/
+.idea/
+.vscode/
+*.exe
+pypigin

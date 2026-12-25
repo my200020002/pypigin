@@ -1,0 +1,82 @@
+name: binaries
+
+# 手动触发：交叉编译 Linux / Windows x64 独立二进制，
+# 发布为 GitHub Release，tag = 编译时间（UTC）
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Release 说明（可选）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write # 创建 tag / release 需要
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ts.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+
+    steps:
+      # 编译时间只算一次（UTC），所有 matrix 分支与 release 共用同一个 tag
+      - name: 生成时间 tag
+        id: ts
+        run: echo "tag=$(date -u '+build-%Y%m%d-%H%M%S')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 交叉编译
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0 # 纯静态，无 libc 依赖，任意环境直接跑
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o "dist/pypigin-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" .
+
+      - name: 上传产物（供 release job 汇总）
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypigin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build # 两个平台都编译成功才发 release
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true # 两个 artifact 合并进同一目录
+
+      - name: 列出文件
+        run: ls -l dist/
+
+      - name: 创建 tag 与 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --title "pypigin $TAG" \
+            --generate-notes \
+            --notes "${{ inputs.note != '' && inputs.note || '交叉编译产物：linux-amd64 / windows-amd64（CGO_ENABLED=0 纯静态）' }}"
