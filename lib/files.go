@@ -1,22 +1,30 @@
 // FileStore 服务包文件（附件）下载。
 //
 // URL 结构与上游一致：
-//   /pypi/web/packages/<h1>/<h2>/<sha256>/<filename>
-// 路径里的 <sha256> 就是文件内容的 sha256（bandersnatch 布局），
-// 下载完成后用它做完整性闸门：不匹配的文件绝不转正。
+//   /pypi/web/packages/<h1>/<h2>/<blake2b256>/<filename>
+// h1+h2+hash 拼起来正好是文件内容的 blake2b-256（warehouse PATH_HASHER），
+// URL 本身就是完整性凭据，下载完成后用它做闸门：不匹配的文件绝不转正。
 //
 // 磁盘布局（Root 即 packages/ 数据目录）：
-//   packages/<h1>/<h2>/<sha256>/<filename>        转正后的文件（已通过校验）
-//   packages/<h1>/<h2>/<sha256>/<filename>.tmp    下载中的临时文件
-//   packages/<h1>/<h2>/<sha256>/<filename>.etag   上游 ETag（续传时用于一致性）
+//   packages/<h1>/<h2>/<hash>/<filename>        转正后的文件（已通过校验）
+//   packages/<h1>/<h2>/<hash>/<filename>.tmp    下载中的临时文件
+//   packages/<h1>/<h2>/<hash>/<filename>.etag   上游 ETag（续传时用于一致性）
+//
+// 两条服务路径：
+//   - 磁盘命中 → http.ServeContent（免费获得 Range/206、304、Accept-Ranges）
+//   - 未命中   → 从上游拉取落盘，两种模式：
+//       a) 客户端没带 Range 且本地无 .tmp 残骸：边下边转发（200 全量流）
+//       b) 否则（客户端带 Range 的元数据探测 / 本地有 .tmp 要续传）：
+//          先完整落盘（下载与客户端连接解耦），再由 ServeContent 精确应答。
+//          原因：uv 解析依赖时会发 Range 只读 wheel 末尾的 zip 目录，
+//          回 200 全量流会被它按偏移解析 → "Failed to read from zip file"；
+//          续传时若把"剩余字节"当 200 全量发给客户端，会得到截断文件。
 //
 // 故障策略：
 //   - 活跃超时（stall watchdog）：60 秒收不到任何字节才算死，总时长不限
 //   - 断点续传：上游支持 Accept-Ranges: bytes，.tmp 残骸 + etag 可续传
-//   - blake2b-256 闸门：URL 路径本身就是 warehouse 计算的内容 blake2b
-//     （packages/<b[0:2]>/<b[2:4]>/<b[4:]>/<filename>），流式 tee 到客户端
-//     的同时落盘 + 累加哈希，完成后与路径比对，不匹配绝不转正
-//     （客户端 uv/pip 还会按索引页的 sha256 自行再校验一次，双保险）
+//   - blake2b-256 闸门：不匹配绝不转正（客户端 uv/pip 还会按索引页
+//     的 sha256 自行再校验一次，双保险）
 //   - 同一文件并发请求用 per-file 锁串行化，后到者等落盘后直接走磁盘
 package store
 
@@ -41,7 +49,7 @@ import (
 
 // FileStore 服务包文件。
 type FileStore struct {
-	Root  string // 数据目录（如 data/packages）
+	Root  string        // 数据目录（如 data/packages）
 	Stall time.Duration // 活跃超时：连续 N 秒无字节才算死
 	*UpstreamStore
 	mu       sync.Mutex
@@ -66,8 +74,6 @@ func NewFileStore(cfg *Config, ups *UpstreamStore) (*FileStore, error) {
 //
 // PyPI warehouse 的布局（forklift/legacy.py）：
 //   packages/<blake2b256[0:2]>/<blake2b256[2:4]>/<blake2b256[4:]>/<filename>
-// 即 h1+h2+hash 拼起来正好是文件内容的 blake2b-256（64 位十六进制）——
-// URL 本身就是完整性凭据，下载后用它做闸门。
 func ValidatePath(h1, h2, hash, filename string) bool {
 	isHex := func(s string) bool {
 		for _, c := range s {
@@ -83,8 +89,7 @@ func ValidatePath(h1, h2, hash, filename string) bool {
 		filename != "" && !strings.ContainsAny(filename, "/\\")
 }
 
-// ServeFile 处理一个包文件请求：磁盘命中直接服务（含 Range/206），
-// 否则从上游流式下载（边转发客户端、边落盘、边算哈希）。
+// ServeFile 处理一个包文件请求。
 func (s *FileStore) ServeFile(w http.ResponseWriter, r *http.Request, h1, h2, hash, filename string) {
 	if !ValidatePath(h1, h2, hash, filename) {
 		http.Error(w, "invalid file path", http.StatusBadRequest)
@@ -94,13 +99,8 @@ func (s *FileStore) ServeFile(w http.ResponseWriter, r *http.Request, h1, h2, ha
 
 	// 磁盘命中：完整校验过的文件，交给 ServeContent
 	// （免费获得 Range/206、If-Modified-Since/304、Accept-Ranges）
-	if fi, err := os.Stat(final); err == nil && fi.Mode().IsRegular() {
-		f, err := os.Open(final)
-		if err == nil {
-			defer f.Close()
-			http.ServeContent(w, r, filename, fi.ModTime(), f)
-			return
-		}
+	if s.serveFromDisk(w, r, final, filename) {
+		return
 	}
 
 	// 未命中：下载。同一文件并发请求串行化，后到者直接用前者的成果。
@@ -109,59 +109,94 @@ func (s *FileStore) ServeFile(w http.ResponseWriter, r *http.Request, h1, h2, ha
 	defer unlock()
 
 	// 双重检查：等锁期间可能已被其他请求下载完成
-	if fi, err := os.Stat(final); err == nil && fi.Mode().IsRegular() {
-		f, err := os.Open(final)
-		if err == nil {
-			defer f.Close()
-			http.ServeContent(w, r, filename, fi.ModTime(), f)
-			return
-		}
+	if s.serveFromDisk(w, r, final, filename) {
+		return
 	}
 
-	if err := s.download(w, r, final, h1, h2, hash, filename); err != nil {
+	// 客户端带 Range（uv 元数据探测）→ 必须先落盘再由 ServeContent 回 206；
+	// 无 Range → 允许 fetchAndStream 边下边转发（若中途发现要续传会自动降级
+	// 为纯落盘，完成后统一走 serveFromDisk）。
+	// Range 路径的下载上下文与客户端连接解耦（Background）：
+	// 客户端中途放弃（uv 探测完就断开/超时）也不打断落盘，产物留给后续请求。
+	var streamTo http.ResponseWriter
+	var dlCtx context.Context
+	if r.Header.Get("Range") == "" {
+		streamTo = w
+		dlCtx = r.Context()
+	} else {
+		dlCtx = context.Background()
+	}
+
+	streamed, err := s.download(dlCtx, streamTo, r.Header.Get("User-Agent"), final, h1, h2, hash, filename)
+	if err != nil {
 		log.Printf("files: %s: %v", key, err)
 		if errors2IsClientGone(err) {
 			return // 客户端自己断了，无需应答
 		}
-		// 离线未命中 / 全部上游 404：明确告知不存在
 		if errors.Is(err, ErrNotFound) {
 			http.Error(w, "no such file (offline cache miss)", http.StatusNotFound)
 			return
 		}
-		if w.Header().Get("Content-Length") == "" {
+		if !streamed && w.Header().Get("Content-Length") == "" {
+			http.Error(w, "file fetch failed", http.StatusServiceUnavailable)
+		}
+		return
+	}
+
+	// 未边下边发（Range 请求 / 续传降级）的场景：现在磁盘上有完整文件了
+	if !streamed {
+		if !s.serveFromDisk(w, r, final, filename) {
 			http.Error(w, "file fetch failed", http.StatusServiceUnavailable)
 		}
 	}
 }
 
-// download 从上游拉文件并流式转发给客户端。
-func (s *FileStore) download(w http.ResponseWriter, r *http.Request, final, h1, h2, hash, filename string) error {
+// serveFromDisk 磁盘命中时用 ServeContent 应答（支持客户端 Range/304）。
+// 返回是否命中。
+func (s *FileStore) serveFromDisk(w http.ResponseWriter, r *http.Request, final, filename string) bool {
+	fi, err := os.Stat(final)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(final)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	http.ServeContent(w, r, filename, fi.ModTime(), f)
+	return true
+}
+
+// download 遍历上游拉取文件。返回 streamed 表示客户端是否已收到完整 200 响应体。
+func (s *FileStore) download(ctx context.Context, w http.ResponseWriter, ua, final, h1, h2, hash, filename string) (streamed bool, err error) {
 	// 离线模式：磁盘没有就不存在，不碰上游
 	if s.Offline {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
-		return fmt.Errorf("files: mkdir: %w", err)
+		return false, fmt.Errorf("files: mkdir: %w", err)
 	}
 	tmp := final + ".tmp"
 
 	// 上游 429/403 冷却复用 UpstreamStore 的机制
 	var lastErr error
 	for _, base := range s.usableUpstreams() {
-		err := s.fetchAndStream(w, r, base, final, tmp, h1, h2, hash, filename)
+		streamed, err := s.fetchAndStream(ctx, w, ua, base, final, tmp, h1, h2, hash, filename)
 		if err == nil {
-			return nil
+			return streamed, nil
 		}
 		if errors2IsClientGone(err) {
-			return err // 客户端断开：停止换上游，留 .tmp 供续传
+			return false, err // 客户端断开：停止换上游，留 .tmp 供续传
 		}
 		lastErr = err
 	}
-	return lastErr
+	return false, lastErr
 }
 
-// fetchAndStream 从单个上游拉取并流式分发。返回 nil 表示成功转正。
-func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base, final, tmp, h1, h2, hash, filename string) error {
+// fetchAndStream 从单个上游拉取。
+// w 为 nil 或续传场景时不向客户端写任何字节（纯落盘，完成后由调用方走磁盘）。
+// 返回 streamed：客户端是否已收到完整 200 响应体。
+func (s *FileStore) fetchAndStream(ctx context.Context, w http.ResponseWriter, ua, base, final, tmp, h1, h2, hash, filename string) (streamed bool, err error) {
 	// ---- 断点续传准备 ----
 	var start int64
 	etagFile := final + ".etag"
@@ -170,16 +205,16 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 		start = fi.Size()
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	url := fmt.Sprintf("%s/packages/%s/%s/%s/%s", base, h1, h2, hash, filename)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("files: build request: %w", err)
+		return false, fmt.Errorf("files: build request: %w", err)
 	}
 	// 透传客户端 UA（镜像按客户端类型区分待遇）
-	if ua := r.Header.Get("User-Agent"); ua != "" {
+	if ua != "" {
 		req.Header.Set("User-Agent", ua)
 	} else {
 		req.Header.Set("User-Agent", "pypigin/0.1.0")
@@ -195,7 +230,7 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 
 	resp, err := s.Client.Do(req)
 	if err != nil {
-		return fmt.Errorf("files: fetch %s: %w", url, err)
+		return false, fmt.Errorf("files: fetch %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
@@ -210,14 +245,16 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden:
 		s.coolDown(base, resp)
-		return fmt.Errorf("files: %s: status %s", url, resp.Status)
+		return false, fmt.Errorf("files: %s: status %s", url, resp.Status)
 	case resp.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("files: %s: 404", url)
+		return false, fmt.Errorf("files: %s: 404", url)
 	case resp.StatusCode == http.StatusNotModified && resuming:
-		// 文件没变但拿不到缺失部分：去掉条件头重新要全量
-		return s.fetchFresh(w, r, base, final, tmp, h1, h2, hash, filename)
+		// ETag 匹配（文件没变），但 nginx 等 RFC 实现对条件请求直接回 304
+		// 而无视 Range，拿不到缺失部分。文件未变说明 .tmp 仍可信——
+		// 去掉 If-None-Match、保留 Range 重试一次（应得 206）。
+		return s.fetchAndStreamNoCondition(ctx, w, ua, base, final, tmp, h1, h2, hash, filename)
 	case resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent:
-		return fmt.Errorf("files: %s: status %s", url, resp.Status)
+		return false, fmt.Errorf("files: %s: status %s", url, resp.Status)
 	}
 
 	// 206 = 从 .tmp 续传；200 = 全量（覆盖旧 .tmp）
@@ -226,21 +263,31 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 		start = 0
 	}
 
-	// ---- 客户端响应头 ----
-	// 首字节之前还可以设置头；续传时客户端从头拿（简化：不做客户端 Range 代理）
-	ct := mime.TypeByExtension(filepath.Ext(filename))
-	if ct == "" {
-		ct = "application/octet-stream"
+	// 只有「全量 200 + 客户端在场 + 客户端没带 Range」才能安全地边下边发：
+	// 客户端带 Range 的请求（元数据探测）必须回 206 精确区间，
+	// 续传场景发给客户端的应是完整文件而非剩余片段——两者都降级为纯落盘。
+	streaming := w != nil && !appending
+	cw := w
+	if !streaming {
+		cw = nil
 	}
-	w.Header().Set("Content-Type", ct)
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		if total, err := strconv.ParseInt(cl, 10, 64); err == nil {
-			w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
-		}
-	}
-	w.WriteHeader(http.StatusOK)
 
-	// ---- 落盘 + 哈希 + 流式转发 ----
+	// ---- 客户端响应头（仅 streaming 模式） ----
+	if streaming {
+		ct := mime.TypeByExtension(filepath.Ext(filename))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", ct)
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			if total, err := strconv.ParseInt(cl, 10, 64); err == nil {
+				w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+
+	// ---- 落盘 + 哈希 + （streaming 模式下）流式转发 ----
 	flags := os.O_CREATE | os.O_WRONLY
 	if appending {
 		flags |= os.O_APPEND
@@ -249,7 +296,7 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 	}
 	f, err := os.OpenFile(tmp, flags, 0o644)
 	if err != nil {
-		return fmt.Errorf("files: open tmp: %w", err)
+		return false, fmt.Errorf("files: open tmp: %w", err)
 	}
 	defer f.Close()
 
@@ -258,11 +305,11 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 		// 续传时哈希要包含已下载部分
 		prev, err := os.Open(tmp)
 		if err != nil {
-			return fmt.Errorf("files: reopen tmp: %w", err)
+			return false, fmt.Errorf("files: reopen tmp: %w", err)
 		}
 		if _, err := io.Copy(h, prev); err != nil {
 			prev.Close()
-			return fmt.Errorf("files: hash tmp: %w", err)
+			return false, fmt.Errorf("files: hash tmp: %w", err)
 		}
 		prev.Close()
 	}
@@ -278,14 +325,16 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 		if n > 0 {
 			stall.kick()
 			if _, werr := f.Write(buf[:n]); werr != nil {
-				return fmt.Errorf("files: write tmp: %w", werr)
+				return false, fmt.Errorf("files: write tmp: %w", werr)
 			}
 			h.Write(buf[:n])
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return errClientGone{werr}
-			}
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
+			if cw != nil {
+				if _, werr := cw.Write(buf[:n]); werr != nil {
+					return false, errClientGone{werr}
+				}
+				if fl, ok := cw.(http.Flusher); ok {
+					fl.Flush()
+				}
 			}
 			written += int64(n)
 		}
@@ -293,7 +342,7 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 			break
 		}
 		if rerr != nil {
-			return fmt.Errorf("files: read upstream: %w", rerr)
+			return false, fmt.Errorf("files: read upstream: %w", rerr)
 		}
 	}
 
@@ -303,31 +352,48 @@ func (s *FileStore) fetchAndStream(w http.ResponseWriter, r *http.Request, base,
 	if got != want {
 		os.Remove(tmp)
 		os.Remove(etagFile)
-		return fmt.Errorf("files: blake2b256 mismatch: got %s want %s (file discarded)", got, want)
+		return false, fmt.Errorf("files: blake2b256 mismatch: got %s want %s (file discarded)", got, want)
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("files: sync tmp: %w", err)
+		return false, fmt.Errorf("files: sync tmp: %w", err)
 	}
 	f.Close()
 
 	// 上游 ETag 存档（供下次续传一致性判断）
 	if et := resp.Header.Get("ETag"); et != "" {
 		if err := writeFileAtomic(etagFile, []byte(et)); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := os.Rename(tmp, final); err != nil {
-		return fmt.Errorf("files: promote %s: %w", final, err)
+		return false, fmt.Errorf("files: promote %s: %w", final, err)
 	}
 	log.Printf("files: stored %s/%s (%d bytes this run, blake2b256 ok)", h1, filename, written)
-	return nil
+	return streaming, nil
 }
 
-// fetchFresh 不带任何条件头重新全量下载（上游 304 但本地只有部分时）。
-func (s *FileStore) fetchFresh(w http.ResponseWriter, r *http.Request, base, final, tmp, h1, h2, hash, filename string) error {
+// fetchFresh 不带任何条件头重新全量下载（本地 .tmp 已不可信时）。
+func (s *FileStore) fetchFresh(ctx context.Context, w http.ResponseWriter, ua, base, final, tmp, h1, h2, hash, filename string) (bool, error) {
 	os.Remove(final + ".etag")
 	os.Remove(tmp)
-	return s.fetchAndStream(w, r, base, final, tmp, h1, h2, hash, filename)
+	return s.fetchAndStream(ctx, w, ua, base, final, tmp, h1, h2, hash, filename)
+}
+
+// fetchAndStreamNoCondition 保留 .tmp 续传，但只发 Range 不发 If-None-Match
+// （上游对条件请求回 304 无视 Range 时的重试路径）。
+func (s *FileStore) fetchAndStreamNoCondition(ctx context.Context, w http.ResponseWriter, ua, base, final, tmp, h1, h2, hash, filename string) (bool, error) {
+	// 与 fetchAndStream 相同的续传准备，但 resuming 视为 false（不再带条件头）
+	// ——直接构造带 start 的请求。为避免改动 fetchAndStream 签名，
+	// 这里通过临时移除 .etag 文件的方式让它走"Range 但无条件头"分支。
+	etagFile := final + ".etag"
+	saved, _ := os.ReadFile(etagFile)
+	os.Remove(etagFile)
+	streamed, err := s.fetchAndStream(ctx, w, ua, base, final, tmp, h1, h2, hash, filename)
+	if err != nil && saved != nil && !errors2IsClientGone(err) {
+		// 失败了把 etag 放回去，供下次判断
+		_ = writeFileAtomic(etagFile, saved)
+	}
+	return streamed, err
 }
 
 // ---- per-file 串行化 ----
