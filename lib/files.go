@@ -113,21 +113,16 @@ func (s *FileStore) ServeFile(w http.ResponseWriter, r *http.Request, h1, h2, ha
 		return
 	}
 
-	// 客户端带 Range（uv 元数据探测）→ 必须先落盘再由 ServeContent 回 206；
-	// 无 Range → 允许 fetchAndStream 边下边转发（若中途发现要续传会自动降级
-	// 为纯落盘，完成后统一走 serveFromDisk）。
-	// Range 路径的下载上下文与客户端连接解耦（Background）：
-	// 客户端中途放弃（uv 探测完就断开/超时）也不打断落盘，产物留给后续请求。
-	var streamTo http.ResponseWriter
-	var dlCtx context.Context
-	if r.Header.Get("Range") == "" {
-		streamTo = w
-		dlCtx = r.Context()
-	} else {
-		dlCtx = context.Background()
+	// 客户端带 Range（uv 元数据探测）→ 直接把 Range 透传上游（206 直通，
+	// 不落盘）：探测的是哪个平台的 wheel 就只拿那几 KB，避免把 mac/linux
+	// 的 wheel 整个拉进缓存。真实安装走完整 GET 才会触发下载+校验+落盘。
+	// 磁盘已有文件时上面已经用 ServeContent 从本地切区间了。
+	if r.Header.Get("Range") != "" {
+		s.proxyRange(w, r, h1, h2, hash, filename)
+		return
 	}
 
-	streamed, err := s.download(dlCtx, streamTo, r.Header.Get("User-Agent"), final, h1, h2, hash, filename)
+	streamed, err := s.download(r.Context(), w, r.Header.Get("User-Agent"), final, h1, h2, hash, filename)
 	if err != nil {
 		log.Printf("files: %s: %v", key, err)
 		if errors2IsClientGone(err) {
@@ -165,6 +160,92 @@ func (s *FileStore) serveFromDisk(w http.ResponseWriter, r *http.Request, final,
 	defer f.Close()
 	http.ServeContent(w, r, filename, fi.ModTime(), f)
 	return true
+}
+
+// proxyRange 把客户端的 Range 请求原样透传给上游，206 直通客户端。
+// 用于 uv/pip 的元数据探测（只读 wheel 末尾几 KB）：
+//   - 不落盘：探测的目标可能是 mac/linux wheel，缓存它们毫无价值
+//   - 不校验哈希：只有片段，闸门无从谈起；完整性由后续完整 GET 的
+//     blake2b 闸门 + 客户端对 sha256 的校验兜底
+//   - 磁盘命中时不会走到这里（ServeFile 已用 ServeContent 本地切区间）
+func (s *FileStore) proxyRange(w http.ResponseWriter, r *http.Request, h1, h2, hash, filename string) {
+	if s.Offline {
+		http.Error(w, "no such file (offline cache miss)", http.StatusNotFound)
+		return
+	}
+	clientRange := r.Header.Get("Range")
+
+	var lastErr error
+	for _, base := range s.usableUpstreams() {
+		url := fmt.Sprintf("%s/packages/%s/%s/%s/%s", base, h1, h2, hash, filename)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("files: build request: %w", err)
+			continue
+		}
+		if ua := r.Header.Get("User-Agent"); ua != "" {
+			req.Header.Set("User-Agent", ua)
+		} else {
+			req.Header.Set("User-Agent", "pypigin/0.1.0")
+		}
+		req.Header.Set("Range", clientRange)
+
+		resp, err := s.Client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("files: fetch %s: %w", url, err)
+			continue
+		}
+
+		Infof("%s %s %s %s",
+			Direction("[server]->", "["+UpstreamLabel(base)+"]"),
+			req.Method,
+			url,
+			StatusColor(resp.StatusCode),
+		)
+
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden:
+			s.coolDown(base, resp)
+			resp.Body.Close()
+			lastErr = fmt.Errorf("files: %s: status %s", url, resp.Status)
+			continue
+		case resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK:
+			resp.Body.Close()
+			lastErr = fmt.Errorf("files: %s: status %s", url, resp.Status)
+			continue
+		}
+
+		// 头透传（Content-Range/Content-Length/Content-Type/ETag 都来自上游）
+		for _, k := range []string{"Content-Range", "Content-Length", "Content-Type", "ETag", "Accept-Ranges"} {
+			if v := resp.Header.Get(k); v != "" {
+				w.Header().Set(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					resp.Body.Close()
+					return // 客户端断开（探测读完就跑是常态）
+				}
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		resp.Body.Close()
+		return
+	}
+
+	if lastErr != nil {
+		log.Printf("files: proxyRange %s: %v", filename, lastErr)
+	}
+	http.Error(w, "file range fetch failed", http.StatusServiceUnavailable)
 }
 
 // download 遍历上游拉取文件。返回 streamed 表示客户端是否已收到完整 200 响应体。
